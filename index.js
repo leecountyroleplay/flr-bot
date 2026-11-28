@@ -410,7 +410,84 @@ async function handleSay(i) {
 	return i.reply({ embeds: [embed], allowedMentions: { parse: [] } }); // never pings anyone
 }
 
+// ---------- /casehistory: every case for one player (give either their Discord user or their Roblox username) ----------
+
+// Bloxlink: Discord account -> linked Roblox account id
+async function robloxIdFromDiscord(discordId) {
+	if (!env.BLOXLINK_API_KEY) throw new Error('Bloxlink is not set up');
+	const r = await fetch(`https://api.blox.link/v4/public/guilds/${guild.id}/discord-to-roblox/${discordId}`, {
+		headers: { Authorization: env.BLOXLINK_API_KEY },
+	});
+	if (r.status === 404) return null;
+	if (!r.ok) throw new Error(`Bloxlink lookup failed (${r.status})`);
+	const data = await r.json();
+	return data.robloxID ? String(data.robloxID) : null;
+}
+
+// newest first, and only the cases this person is allowed to see (kick cases: kick or ban role, ban cases: ban role)
+function viewableCases(userId, member) {
+	return Object.values(db.cases)
+		.filter((c) => c.userId === String(userId) && allowed(member, c.type))
+		.sort((a, b) => b.number - a.number);
+}
+
+async function handleCaseHistory(i) {
+	if (!allowed(i.member, 'kick')) return deny(i, "You don't have permission to view cases.");
+	const discordUser = i.options.getUser('case_by_discord');
+	const robloxName = (i.options.getString('case_by_roblox') || '').trim();
+	if (!discordUser && !robloxName) return deny(i, 'Fill in either case_by_discord or case_by_roblox.');
+	if (discordUser && robloxName) return deny(i, 'Fill in just one of them, not both.');
+	await i.deferReply({ flags: MessageFlags.Ephemeral });
+	try {
+		let userId;
+		let who;
+		if (robloxName) {
+			if (!/^\w{3,20}$/.test(robloxName)) return i.editReply("That doesn't look like a Roblox username.");
+			const u = await lookupRobloxUser(robloxName);
+			if (!u) return i.editReply(`I couldn't find a Roblox user called ${robloxName}.`);
+			userId = u.id;
+			who = u.name;
+		} else {
+			userId = await robloxIdFromDiscord(discordUser.id);
+			if (!userId) return i.editReply(`Bloxlink doesn't have a Roblox account linked to ${discordUser.username}.`);
+			who = discordUser.username;
+		}
+
+		const list = viewableCases(userId, i.member);
+		if (list.length === 0) return i.editReply(`I couldn't find any cases for ${who} that you can view.`);
+
+		const MAX = 20;
+		const kicks = list.filter((c) => c.type === 'kick').length;
+		const bans = list.length - kicks;
+		const voided = list.filter((c) => c.voided).length;
+		const rows = list.slice(0, MAX).map((c) => {
+			const reason = c.reason.length > 70 ? c.reason.slice(0, 67) + '...' : c.reason;
+			const text = `**Case ${c.number}** · ${cap(c.type)} · ${reason} · by ${c.staffName} · <t:${c.time}:d>`;
+			return c.voided ? `~~${text}~~ (voided)` : text;
+		});
+		const description = [
+			`**Username:** ${list[0].username}`,
+			`**User ID:** ${userId}`,
+			`**Cases:** ${list.length} (${kicks} kick${kicks === 1 ? '' : 's'}, ${bans} ban${bans === 1 ? '' : 's'}, ${voided} voided)`,
+			DIVIDER,
+			...rows,
+			...(list.length > MAX ? ['', `Showing the newest ${MAX} of ${list.length}. Use /case to open an older one.`] : []),
+		].join('\n');
+		const embed = new EmbedBuilder()
+			.setAuthor({ name: 'FLR I Cases' })
+			.setTitle('FLR I Case History')
+			.setColor(0x5865f2)
+			.setThumbnail(headshot(userId))
+			.setDescription(description);
+		return i.editReply({ embeds: [embed] });
+	} catch (err) {
+		console.error(err);
+		return i.editReply(`Something went wrong: ${err.message}`);
+	}
+}
+
 function handleCommand(i) {
+	if (i.commandName === 'casehistory') return handleCaseHistory(i);
 	if (i.commandName === 'case') return handleCaseLookup(i);
 	if (i.commandName === 'newcase') return handleNewCase(i);
 	if (i.commandName === 'say') return handleSay(i);
@@ -568,13 +645,20 @@ client.once('clientReady', async () => {
 				.addStringOption((o) => o.setName('reason').setDescription('The reason').setMinLength(1).setMaxLength(300).setRequired(true))
 				.toJSON(),
 			new SlashCommandBuilder()
+				.setName('casehistory')
+				.setDescription('Show every case for a player (fill in one of the two options)')
+				.setDMPermission(false)
+				.addUserOption((o) => o.setName('case_by_discord').setDescription('Find their cases by Discord user'))
+				.addStringOption((o) => o.setName('case_by_roblox').setDescription('Find their cases by Roblox username').setMinLength(3).setMaxLength(20))
+				.toJSON(),
+			new SlashCommandBuilder()
 				.setName('say')
 				.setDescription('Send a message as the bot')
 				.setDMPermission(false)
 				.addStringOption((o) => o.setName('message').setDescription('What to say (at least 3 characters)').setMinLength(3).setMaxLength(1000).setRequired(true))
 				.toJSON(),
 		]);
-		console.log('The /case, /newcase and /say commands are ready.');
+		console.log('The /case, /casehistory, /newcase and /say commands are ready.');
 	} catch (err) {
 		console.error('COMMAND PROBLEM: could not add /case (' + err.message + '). Invite the bot again with the "applications.commands" scope ticked.');
 	}
