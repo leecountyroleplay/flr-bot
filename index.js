@@ -45,7 +45,7 @@ const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
 const DATA_DIR = env.DATA_DIR || env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'cases.json');
-let db = { next: 1, cases: {}, seen: {}, trackingSince: null };
+let db = { next: 1, cases: {} };
 
 function loadCases() {
 	fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -56,12 +56,6 @@ function loadCases() {
 			// never carry on with an empty list: that could reuse old case numbers
 			throw new Error(`Could not read ${DB_FILE} (${err.message}). Fix or move that file; it has not been overwritten.`);
 		}
-	}
-	// older files don't have these yet
-	if (!db.seen) db.seen = {};
-	if (!db.trackingSince) {
-		db.trackingSince = Math.floor(Date.now() / 1000); // when the bot began recording joins and leaves
-		saveCases();
 	}
 }
 function saveCases() {
@@ -114,23 +108,6 @@ function voidProblem(c, userId, hasPermission) {
 	if (c.staffId !== userId) return 'Only the staff member who made this case can void it.';
 	return null;
 }
-// Remember when each player last joined / left the game (used by /testerhistory)
-function recordSeen(userId, username, event, time) {
-	const r = db.seen[userId] || {};
-	r.username = username;
-	if (event === 'join') r.lastJoin = time;
-	else r.lastLeave = time;
-	db.seen[userId] = r;
-	saveCases();
-}
-// null = no record. inGame = joined and hasn't left yet (but a join more than 12 hours old is treated as a missed leave).
-function lastSeen(r, now) {
-	if (!r || (!r.lastJoin && !r.lastLeave)) return null;
-	const join = r.lastJoin || 0;
-	const leave = r.lastLeave || 0;
-	if (join > leave && now - join < 12 * 3600) return { inGame: true, time: join };
-	return { inGame: false, time: Math.max(join, leave) };
-}
 // ---------- end cases store ----------
 
 try {
@@ -143,8 +120,7 @@ if (!env.DATA_DIR && !env.RAILWAY_VOLUME_MOUNT_PATH) {
 	console.warn('WARNING: no Volume attached, so cases are stored in a temporary folder and will be LOST when the bot redeploys.');
 }
 
-// GuildMembers is a privileged intent: switch on "Server Members Intent" in the Developer Portal (Bot tab) or login fails.
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
+const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 let guild;
 let logChannel;
 
@@ -199,7 +175,6 @@ async function onEvent(ev) {
 	if (ev.event !== 'join' && ev.event !== 'leave') throw new Error('bad event');
 	const joined = ev.event === 'join';
 	const time = Math.floor(Number(ev.time)) || Math.floor(Date.now() / 1000);
-	recordSeen(userId, username, ev.event, time);
 
 	const info = await discordInfo(userId);
 	const lines = [
@@ -511,93 +486,7 @@ async function handleCaseHistory(i) {
 	}
 }
 
-// ---------- /testerhistory: when each tester was last in the game ----------
-
-const TESTER_ROLE = '1576198539824988311'; // everyone with this Discord role is a tester
-const TESTER_HISTORY_ROLES = ['1570634583907508244']; // only these roles can use /testerhistory
-
-let membersLoaded = false;
-const robloxIdCache = new Map(); // discord id -> { id, at }, so Bloxlink isn't asked again for 10 minutes
-async function cachedRobloxId(discordId) {
-	const hit = robloxIdCache.get(discordId);
-	if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.id;
-	const id = await robloxIdFromDiscord(discordId);
-	robloxIdCache.set(discordId, { id, at: Date.now() });
-	return id;
-}
-
-function testerLine(r) {
-	const name = r.rec && r.rec.username ? `${r.rec.username} (@${r.discord})` : `@${r.discord}`;
-	if (r.problem) return `**${name}** · ${r.problem}`;
-	if (!r.robloxId) return `**${name}** · No Roblox account linked on Bloxlink`;
-	if (!r.seen) return `**${name}** · No record yet`;
-	if (r.seen.inGame) return `**${name}** · In the game now (joined <t:${r.seen.time}:t>)`;
-	return `**${name}** · <t:${r.seen.time}:F> (<t:${r.seen.time}:R>)`;
-}
-
-async function handleTesterHistory(i) {
-	if (!hasRole(i.member, TESTER_HISTORY_ROLES)) return deny(i, "You don't have permission to use this command.");
-	await i.deferReply({ flags: MessageFlags.Ephemeral });
-	try {
-		if (!membersLoaded) {
-			await guild.members.fetch();
-			membersLoaded = true;
-		}
-		const testers = [...guild.members.cache.values()].filter((m) => !m.user.bot && m.roles.cache.has(TESTER_ROLE));
-		if (testers.length === 0) return i.editReply('Nobody has the tester role right now.');
-
-		const now = Math.floor(Date.now() / 1000);
-		const rows = [];
-		for (let n = 0; n < testers.length; n += 5) { // five Bloxlink lookups at a time
-			const batch = testers.slice(n, n + 5);
-			rows.push(...await Promise.all(batch.map(async (m) => {
-				let robloxId = null;
-				let problem = null;
-				try {
-					robloxId = await cachedRobloxId(m.id);
-				} catch (err) {
-					problem = 'Bloxlink lookup failed';
-				}
-				const rec = robloxId ? db.seen[robloxId] : null;
-				return { discord: m.user.username, robloxId, rec, problem, seen: lastSeen(rec, now) };
-			})));
-		}
-		// in the game now first, then the most recently seen, then everyone with no record
-		rows.sort((a, b) => {
-			const ra = a.seen ? (a.seen.inGame ? 2 : 1) : 0;
-			const rb = b.seen ? (b.seen.inGame ? 2 : 1) : 0;
-			if (ra !== rb) return rb - ra;
-			return (b.seen ? b.seen.time : 0) - (a.seen ? a.seen.time : 0);
-		});
-
-		const header = `**Testers:** ${rows.length}\nRecording joins since <t:${db.trackingSince}:F>. Earlier visits aren't known.`;
-		const chunks = [];
-		let cur = [];
-		let len = 0;
-		for (const line of rows.map(testerLine)) {
-			if (len + line.length > 3500 && cur.length) {
-				chunks.push(cur);
-				cur = [];
-				len = 0;
-			}
-			cur.push(line);
-			len += line.length + 1;
-		}
-		if (cur.length) chunks.push(cur);
-		const embeds = chunks.slice(0, 10).map((c, idx) => {
-			const e = new EmbedBuilder().setColor(0x5865f2).setDescription((idx === 0 ? `${header}\n${DIVIDER}\n` : '') + c.join('\n'));
-			if (idx === 0) e.setAuthor({ name: AUTHOR }).setTitle('FLR I Tester History');
-			return e;
-		});
-		return i.editReply({ embeds });
-	} catch (err) {
-		console.error(err);
-		return i.editReply(`Something went wrong: ${err.message}`);
-	}
-}
-
 function handleCommand(i) {
-	if (i.commandName === 'testerhistory') return handleTesterHistory(i);
 	if (i.commandName === 'casehistory') return handleCaseHistory(i);
 	if (i.commandName === 'case') return handleCaseLookup(i);
 	if (i.commandName === 'newcase') return handleNewCase(i);
@@ -763,23 +652,18 @@ client.once('clientReady', async () => {
 				.addStringOption((o) => o.setName('case_by_roblox').setDescription('Find their cases by Roblox username').setMinLength(3).setMaxLength(20))
 				.toJSON(),
 			new SlashCommandBuilder()
-				.setName('testerhistory')
-				.setDescription('Show when each game tester was last in the game')
-				.setDMPermission(false)
-				.toJSON(),
-			new SlashCommandBuilder()
 				.setName('say')
 				.setDescription('Send a message as the bot')
 				.setDMPermission(false)
 				.addStringOption((o) => o.setName('message').setDescription('What to say (at least 3 characters)').setMinLength(3).setMaxLength(1000).setRequired(true))
 				.toJSON(),
 		]);
-		console.log('The /case, /casehistory, /newcase, /testerhistory and /say commands are ready.');
+		console.log('The /case, /casehistory, /newcase and /say commands are ready.');
 	} catch (err) {
 		console.error('COMMAND PROBLEM: could not add /case (' + err.message + '). Invite the bot again with the "applications.commands" scope ticked.');
 	}
 });
 client.login(env.DISCORD_TOKEN).catch((err) => {
-	console.error('LOGIN PROBLEM: ' + err.message + ' -- If it mentions "disallowed intents", switch on "Server Members Intent" in the Developer Portal (Bot tab). Otherwise reset DISCORD_TOKEN in the Developer Portal and paste it again.');
+	console.error('LOGIN PROBLEM: Discord would not accept DISCORD_TOKEN. Reset the token in the Developer Portal and paste it again. (' + err.message + ')');
 	process.exit(1);
 });
