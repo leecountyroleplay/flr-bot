@@ -1,29 +1,32 @@
-// FLR Discord bot: join/leave logs with Kick / Ban buttons.
+// FLR Discord bot: join/leave logs with Kick / Ban buttons, moderation cases and the /case command.
 // The game sends join/leave events here; this bot posts the embeds, handles the buttons and the "Reason" pop-up,
 // then tells the game (Roblox Open Cloud) to kick / ban and posts the result to the staff log webhook.
+// Every kick / ban gets a unique case number, which can be looked up with /case.
 // Needs Node 20.6+ and discord.js 14.  Run:  npm install   then   npm start
 
 const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
 const {
 	Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
-	ModalBuilder, TextInputBuilder, TextInputStyle, MessageFlags,
+	ModalBuilder, TextInputBuilder, TextInputStyle, MessageFlags, SlashCommandBuilder,
 } = require('discord.js');
 
 const env = process.env;
 // Pasted values sometimes keep stray spaces, line breaks or quote marks around them; clean them off
 for (const k of ['DISCORD_TOKEN', 'GUILD_ID', 'JOIN_LOG_WEBHOOK_URL', 'STAFF_LOG_WEBHOOK_URL', 'BLOXLINK_API_KEY',
-	'ROBLOX_API_KEY', 'UNIVERSE_ID', 'SHARED_SECRET', 'BANNER_URL', 'PORT']) {
+	'ROBLOX_API_KEY', 'UNIVERSE_ID', 'SHARED_SECRET', 'BANNER_URL', 'PORT', 'DATA_DIR']) {
 	if (typeof env[k] === 'string') env[k] = env[k].replace(/[\r\n]/g, '').trim().replace(/^(["'])(.*)\1$/, '$2').trim();
 }
 process.on('unhandledRejection', (err) => console.error('ERROR (unhandled):', err && err.message ? err.message : err));
-const REQUIRED =['DISCORD_TOKEN', 'GUILD_ID', 'JOIN_LOG_WEBHOOK_URL', 'STAFF_LOG_WEBHOOK_URL', 'ROBLOX_API_KEY', 'UNIVERSE_ID', 'SHARED_SECRET'];
+const REQUIRED = ['DISCORD_TOKEN', 'GUILD_ID', 'JOIN_LOG_WEBHOOK_URL', 'STAFF_LOG_WEBHOOK_URL', 'ROBLOX_API_KEY', 'UNIVERSE_ID', 'SHARED_SECRET'];
 const missing = REQUIRED.filter((k) => !env[k]);
 if (missing.length) {
 	console.error('Missing in .env: ' + missing.join(', '));
 	process.exit(1);
 }
 
-// Role ids that may use each button
+// Role ids that may use each button (and see / change that kind of case)
 const KICK_ROLES = ['1570634583907508244', '1570634563984695489'];
 const BAN_ROLES = ['1570634583907508244'];
 
@@ -32,7 +35,90 @@ const AUTHOR = 'FLR I Game Logs';
 const GREEN = 0x2ecc71;
 const RED = 0xe74c3c;
 const YELLOW = 0xf1c40f;
+const GREY = 0x95a5a6;
 const DIVIDER = '━━━━━━━━━━━━━━━━━━━━';
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+// ---------- cases store (kept in a file so case numbers survive restarts) ----------
+// On Railway: add a Volume to the bot (right click the bot's box > Attach Volume). Without one the file is wiped on every
+// redeploy and case numbers would start again from 1.
+
+const DATA_DIR = env.DATA_DIR || env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, 'data');
+const DB_FILE = path.join(DATA_DIR, 'cases.json');
+let db = { next: 1, cases: {} };
+
+function loadCases() {
+	fs.mkdirSync(DATA_DIR, { recursive: true });
+	if (fs.existsSync(DB_FILE)) {
+		try {
+			db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+		} catch (err) {
+			// never carry on with an empty list: that could reuse old case numbers
+			throw new Error(`Could not read ${DB_FILE} (${err.message}). Fix or move that file; it has not been overwritten.`);
+		}
+	}
+}
+function saveCases() {
+	const tmp = DB_FILE + '.tmp';
+	fs.writeFileSync(tmp, JSON.stringify(db));
+	fs.renameSync(tmp, DB_FILE);
+}
+// The next number is taken and saved in one step (Node runs one thing at a time), so two cases can never share a number.
+function createCase(data) {
+	const number = db.next++;
+	const c = { ...data, number, time: Math.floor(Date.now() / 1000), voided: false };
+	db.cases[number] = c;
+	saveCases();
+	return c;
+}
+const getCase = (n) => db.cases[n] || null;
+function voidCase(n, by) {
+	const c = db.cases[n];
+	c.voided = true;
+	c.voidedBy = by;
+	c.voidedAt = Math.floor(Date.now() / 1000);
+	saveCases();
+	return c;
+}
+// the newest case that escalated this kick into a ban (ignoring voided ones)
+function findEscalation(n) {
+	return Object.values(db.cases).find((x) => x.escalatedFrom === n && !x.voided) || null;
+}
+function caseLines(c) {
+	const lines = [
+		`${c.username} was ${c.type === 'kick' ? 'kicked' : 'banned'} for ${c.reason} by ${c.staffName}`,
+		DIVIDER,
+		`**Type:** ${cap(c.type)}`,
+		`**Username:** ${c.username}`,
+		`**User ID:** ${c.userId}`,
+		`**Reason:** ${c.reason}`,
+		`**Staff:** ${c.staffName}`,
+		`**Date:** <t:${c.time}:F>`,
+	];
+	if (c.escalatedFrom) lines.push(`**Escalated from:** Case ${c.escalatedFrom}`);
+	const esc = findEscalation(c.number);
+	if (esc) lines.push(`**Escalated to:** Case ${esc.number}`);
+	if (c.voided) lines.push('', `Voided by ${c.voidedBy}`);
+	return lines;
+}
+// Voiding: only the staff member who made the case, and only if their roles allow that kind of case.
+function voidProblem(c, userId, hasPermission) {
+	if (c.voided) return 'This case is already voided.';
+	if (!hasPermission) return `You don't have permission to void ${c.type} cases.`;
+	if (c.staffId !== userId) return 'Only the staff member who made this case can void it.';
+	return null;
+}
+// ---------- end cases store ----------
+
+try {
+	loadCases();
+} catch (err) {
+	console.error(err.message);
+	process.exit(1);
+}
+if (!env.DATA_DIR && !env.RAILWAY_VOLUME_MOUNT_PATH) {
+	console.warn('WARNING: no Volume attached, so cases are stored in a temporary folder and will be LOST when the bot redeploys.');
+}
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 let guild;
@@ -41,7 +127,6 @@ let logChannel;
 // ---------- helpers ----------
 
 const headshot = (userId) => `https://www.roblox.com/headshot-thumbnail/image?userId=${userId}&width=150&height=150&format=png`;
-const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
 function hasRole(member, roleIds) {
 	const r = member && member.roles;
@@ -143,16 +228,17 @@ async function robloxBan(userId, reason, staff) {
 
 // ---------- staff log webhook ----------
 
-async function staffLog(action, userId, username, reason, staff) {
-	const kicked = action === 'kick';
-	const embed = baseEmbed(kicked ? 'FLR I Kick Log' : 'FLR I Ban Log', kicked ? YELLOW : RED, userId)
+async function staffLog(c) {
+	const kicked = c.type === 'kick';
+	const embed = baseEmbed(kicked ? 'FLR I Kick Log' : 'FLR I Ban Log', kicked ? YELLOW : RED, c.userId)
 		.setDescription([
-			`${username} was ${kicked ? 'kicked' : 'banned'} for ${reason} by ${staff}`,
+			`${c.username} was ${kicked ? 'kicked' : 'banned'} for ${c.reason} by ${c.staffName}`,
 			DIVIDER,
-			`**Username:** ${username}`,
-			`**User ID:** ${userId}`,
-			`**Reason:** ${reason}`,
-			`**Staff:** ${staff}`,
+			`**Case:** ${c.number}`,
+			`**Username:** ${c.username}`,
+			`**User ID:** ${c.userId}`,
+			`**Reason:** ${c.reason}`,
+			`**Staff:** ${c.staffName}`,
 		].join('\n'));
 	const r = await fetch(env.STAFF_LOG_WEBHOOK_URL, {
 		method: 'POST',
@@ -160,6 +246,24 @@ async function staffLog(action, userId, username, reason, staff) {
 		body: JSON.stringify({ embeds: [embed.toJSON()] }),
 	});
 	if (!r.ok) console.warn('Staff log webhook failed:', r.status, await r.text());
+}
+
+// ---------- DM to the punished player ----------
+
+// Only works if Bloxlink links them to a Discord account that is in our server and their DMs are open.
+async function dmPunished(c) {
+	const info = await discordInfo(c.userId);
+	if (!info || !info.inServer) return "I couldn't DM them (they aren't in the Discord, or Bloxlink doesn't know them).";
+	try {
+		const user = await client.users.fetch(info.id);
+		await user.send(
+			`You have been ${c.type === 'kick' ? 'Kicked' : 'Banned'} from Flamingo Land Roblox's in-game server by ${c.staffName} for ${c.reason}. ` +
+			`Feel free to appeal the decision in our Discord. Case number: ${c.number}.`,
+		);
+		return 'They were sent a DM.';
+	} catch (err) {
+		return "I couldn't DM them (their DMs are closed).";
+	}
 }
 
 // ---------- kick confirmation from the game ----------
@@ -176,66 +280,158 @@ function onResult(data) {
 	if (fn) fn(data);
 }
 
-// ---------- buttons and the Reason pop-up ----------
+// ---------- punishing (used by the Kick / Ban buttons and by Escalate) ----------
+
+// returns the new case, or null if the player wasn't in the game
+async function doKick(i, userId, username, reason) {
+	const staffName = i.user.username;
+	const result = waitForResult(`kick:${userId}`, 10000);
+	await publish({ action: 'kick', userId: Number(userId), username, reason, staff: staffName });
+	const r = await result;
+	if (!r || !r.success) return null;
+	const c = createCase({ type: 'kick', userId: String(userId), username, reason, staffId: i.user.id, staffName });
+	await staffLog(c);
+	return c;
+}
+
+async function doBan(i, userId, username, reason, escalatedFrom) {
+	const staffName = i.user.username;
+	await robloxBan(userId, reason, staffName);
+	await publish({ action: 'ban', userId: Number(userId), username, reason, staff: staffName })
+		.catch((e) => console.warn('Could not tell the game to remove the player:', e.message));
+	const c = createCase({ type: 'ban', userId: String(userId), username, reason, staffId: i.user.id, staffName, escalatedFrom });
+	await staffLog(c);
+	return c;
+}
+
+// ---------- case embed ----------
+
+function caseEmbed(c) {
+	const e = new EmbedBuilder()
+		.setAuthor({ name: 'FLR I Cases' })
+		.setTitle(`FLR I Case ${c.number}`)
+		.setColor(c.voided ? GREY : c.type === 'kick' ? YELLOW : RED)
+		.setThumbnail(headshot(c.userId))
+		.setDescription(caseLines(c).join('\n'))
+		.setTimestamp(c.time * 1000);
+	if (env.BANNER_URL) e.setImage(env.BANNER_URL);
+	return e;
+}
+
+// Escalate only on kick cases; Void on both. A voided case keeps its embed but loses its buttons.
+function caseButtons(c) {
+	if (c.voided) return [];
+	const buttons = [];
+	if (c.type === 'kick') buttons.push(new ButtonBuilder().setCustomId(`esc|${c.number}`).setLabel('Escalate').setStyle(ButtonStyle.Primary));
+	buttons.push(new ButtonBuilder().setCustomId(`void|${c.number}`).setLabel('Void').setStyle(ButtonStyle.Danger));
+	return [new ActionRowBuilder().addComponents(...buttons)];
+}
+
+function reasonModal(customId, title) {
+	return new ModalBuilder()
+		.setCustomId(customId)
+		.setTitle(title.slice(0, 45))
+		.addComponents(new ActionRowBuilder().addComponents(
+			new TextInputBuilder()
+				.setCustomId('reason')
+				.setLabel('Reason')
+				.setStyle(TextInputStyle.Paragraph)
+				.setRequired(true)
+				.setMinLength(1)
+				.setMaxLength(300),
+		));
+}
+
+const deny = (i, content) => i.reply({ content, flags: MessageFlags.Ephemeral });
+
+// ---------- /case ----------
+
+async function handleCaseCommand(i) {
+	if (i.commandName !== 'case') return;
+	const c = getCase(i.options.getInteger('number', true));
+	// kick cases: anyone who can kick (ban role included). Ban cases: ban role only.
+	if (!c || !allowed(i.member, c.type)) return deny(i, "I couldn't find a case with that number that you can view.");
+	return i.reply({ embeds: [caseEmbed(c)], components: caseButtons(c), flags: MessageFlags.Ephemeral });
+}
+
+// ---------- buttons ----------
+
+async function handleButton(i) {
+	const [action, a, b] = i.customId.split('|');
+
+	if (action === 'kick' || action === 'ban') { // a = user id, b = username (from a join/leave log)
+		if (!allowed(i.member, action)) return deny(i, `You don't have permission to use the ${cap(action)} button.`);
+		return i.showModal(reasonModal(`${action}m|${a}|${b}`, `${cap(action)} ${b}`));
+	}
+
+	if (action === 'void') { // a = case number
+		const c = getCase(a);
+		if (!c) return deny(i, "I couldn't find that case.");
+		const problem = voidProblem(c, i.user.id, allowed(i.member, c.type));
+		if (problem) return deny(i, problem);
+		voidCase(c.number, i.user.username);
+		return i.update({ embeds: [caseEmbed(c)], components: [] });
+	}
+
+	if (action === 'esc') { // a = case number
+		const c = getCase(a);
+		if (!c || c.type !== 'kick') return deny(i, "I couldn't find that kick case.");
+		if (!allowed(i.member, 'ban')) return deny(i, 'Escalating a kick makes a ban, so you need ban permission to do it.');
+		if (c.voided) return deny(i, 'This case is voided, so it can no longer be escalated.');
+		const existing = findEscalation(c.number);
+		if (existing) return deny(i, `This case was already escalated (Case ${existing.number}).`);
+		return i.showModal(reasonModal(`escm|${c.number}`, `Escalate Case ${c.number} to a ban`));
+	}
+}
+
+// ---------- the Reason pop-up ----------
+
+async function handleModal(i) {
+	const [kind, a, b] = i.customId.split('|');
+	const reason = i.fields.getTextInputValue('reason').trim();
+
+	if (kind === 'kickm' || kind === 'banm') { // a = user id, b = username
+		const action = kind === 'kickm' ? 'kick' : 'ban';
+		if (!allowed(i.member, action)) return deny(i, `You don't have permission to ${action} players.`);
+		if (!reason) return deny(i, 'You must give a reason.');
+		await i.deferReply({ flags: MessageFlags.Ephemeral });
+		try {
+			if (action === 'kick') {
+				const c = await doKick(i, a, b, reason);
+				if (!c) return i.editReply(`${b} isn't in the game right now, so nobody was kicked.`);
+				return i.editReply(`${b} has been kicked. Case ${c.number}. ${await dmPunished(c)}`);
+			}
+			const c = await doBan(i, a, b, reason);
+			return i.editReply(`${b} has been banned. Case ${c.number}. ${await dmPunished(c)}`);
+		} catch (err) {
+			console.error(err);
+			return i.editReply(`Something went wrong: ${err.message}`);
+		}
+	}
+
+	if (kind === 'escm') { // a = case number being escalated
+		const old = getCase(a);
+		if (!old || old.type !== 'kick') return deny(i, "I couldn't find that kick case.");
+		if (!allowed(i.member, 'ban')) return deny(i, 'You need ban permission to escalate a kick.');
+		if (old.voided) return deny(i, 'This case is voided, so it can no longer be escalated.');
+		if (findEscalation(old.number)) return deny(i, 'This case was already escalated.');
+		if (!reason) return deny(i, 'You must give a reason.');
+		await i.deferReply({ flags: MessageFlags.Ephemeral });
+		try {
+			const c = await doBan(i, old.userId, old.username, reason, old.number);
+			return i.editReply(`${old.username} has been banned (escalated from Case ${old.number}). New case: ${c.number}. ${await dmPunished(c)}`);
+		} catch (err) {
+			console.error(err);
+			return i.editReply(`Something went wrong: ${err.message}`);
+		}
+	}
+}
 
 client.on('interactionCreate', async (i) => {
 	try {
-		if (i.isButton()) {
-			const [action, userId, username] = i.customId.split('|');
-			if (action !== 'kick' && action !== 'ban') return;
-			if (!allowed(i.member, action)) {
-				return i.reply({ content: `You don't have permission to use the ${cap(action)} button.`, flags: MessageFlags.Ephemeral });
-			}
-			const modal = new ModalBuilder()
-				.setCustomId(`${action}m|${userId}|${username}`)
-				.setTitle(`${cap(action)} ${username}`)
-				.addComponents(new ActionRowBuilder().addComponents(
-					new TextInputBuilder()
-						.setCustomId('reason')
-						.setLabel('Reason')
-						.setStyle(TextInputStyle.Paragraph)
-						.setRequired(true)
-						.setMinLength(1)
-						.setMaxLength(300),
-				));
-			return i.showModal(modal);
-		}
-
-		if (i.isModalSubmit()) {
-			const [kind, userId, username] = i.customId.split('|');
-			const action = kind === 'kickm' ? 'kick' : kind === 'banm' ? 'ban' : null;
-			if (!action) return;
-			if (!allowed(i.member, action)) {
-				return i.reply({ content: `You don't have permission to ${action} players.`, flags: MessageFlags.Ephemeral });
-			}
-			const reason = i.fields.getTextInputValue('reason').trim();
-			if (!reason) {
-				return i.reply({ content: 'You must give a reason.', flags: MessageFlags.Ephemeral });
-			}
-			await i.deferReply({ flags: MessageFlags.Ephemeral });
-
-			const staff = i.user.username;
-			const payload = { action, userId: Number(userId), username, reason, staff };
-			try {
-				if (action === 'ban') {
-					await robloxBan(userId, reason, staff);
-					await publish(payload).catch((e) => console.warn('Could not tell the game to remove the player:', e.message));
-					await staffLog('ban', userId, username, reason, staff);
-					return i.editReply(`${username} has been banned.`);
-				}
-				const result = waitForResult(`kick:${userId}`, 10000);
-				await publish(payload);
-				const r = await result;
-				if (!r || !r.success) {
-					return i.editReply(`${username} isn't in the game right now, so nobody was kicked.`);
-				}
-				await staffLog('kick', userId, username, reason, staff);
-				return i.editReply(`${username} has been kicked.`);
-			} catch (err) {
-				console.error(err);
-				return i.editReply(`Something went wrong: ${err.message}`);
-			}
-		}
+		if (i.isChatInputCommand()) return await handleCaseCommand(i);
+		if (i.isButton()) return await handleButton(i);
+		if (i.isModalSubmit()) return await handleModal(i);
 	} catch (err) {
 		console.error('Interaction error:', err);
 	}
@@ -290,6 +486,20 @@ client.once('clientReady', async () => {
 		console.log(`Ready as ${client.user.tag}, posting logs in #${logChannel.name}`);
 	} catch (err) {
 		console.error(`STARTUP PROBLEM while ${step}: ${err.message}`);
+		return;
+	}
+	try {
+		await guild.commands.set([
+			new SlashCommandBuilder()
+				.setName('case')
+				.setDescription('Look up a moderation case')
+				.setDMPermission(false)
+				.addIntegerOption((o) => o.setName('number').setDescription('The case number').setMinValue(1).setRequired(true))
+				.toJSON(),
+		]);
+		console.log('The /case command is ready.');
+	} catch (err) {
+		console.error('COMMAND PROBLEM: could not add /case (' + err.message + '). Invite the bot again with the "applications.commands" scope ticked.');
 	}
 });
 client.login(env.DISCORD_TOKEN).catch((err) => {
