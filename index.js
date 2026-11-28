@@ -346,12 +346,74 @@ const deny = (i, content) => i.reply({ content, flags: MessageFlags.Ephemeral })
 
 // ---------- /case ----------
 
-async function handleCaseCommand(i) {
-	if (i.commandName !== 'case') return;
+async function handleCaseLookup(i) {
 	const c = getCase(i.options.getInteger('number', true));
 	// kick cases: anyone who can kick (ban role included). Ban cases: ban role only.
 	if (!c || !allowed(i.member, c.type)) return deny(i, "I couldn't find a case with that number that you can view.");
 	return i.reply({ embeds: [caseEmbed(c)], components: caseButtons(c), flags: MessageFlags.Ephemeral });
+}
+
+// ---------- /newcase: make a kick or ban case by hand (same permissions as the Kick / Ban buttons) ----------
+// This only RECORDS the case (and logs it, and DMs the player). It does not kick or ban anyone in the game.
+
+async function lookupRobloxUser(name) {
+	const r = await fetch('https://users.roblox.com/v1/usernames/users', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ usernames: [name], excludeBannedUsers: false }),
+	});
+	if (!r.ok) throw new Error(`Roblox username lookup failed (${r.status})`);
+	const data = await r.json();
+	const u = data.data && data.data[0];
+	return u ? { id: String(u.id), name: u.name } : null;
+}
+
+async function handleNewCase(i) {
+	const type = i.options.getString('type', true);
+	if (type !== 'kick' && type !== 'ban') return;
+	if (!allowed(i.member, type)) return deny(i, `You don't have permission to create ${type} cases.`);
+	const username = i.options.getString('username', true).trim();
+	const reason = i.options.getString('reason', true).trim();
+	if (!/^\w{3,20}$/.test(username)) return deny(i, "That doesn't look like a Roblox username.");
+	if (!reason) return deny(i, 'You must give a reason.');
+	await i.deferReply({ flags: MessageFlags.Ephemeral });
+	try {
+		const user = await lookupRobloxUser(username);
+		if (!user) return i.editReply(`I couldn't find a Roblox user called ${username}.`);
+		const c = createCase({ type, userId: user.id, username: user.name, reason, staffId: i.user.id, staffName: i.user.username });
+		await staffLog(c);
+		const dm = await dmPunished(c);
+		return i.editReply({
+			content: `Case ${c.number} created. This only records the case: it doesn't kick or ban anyone in the game. ${dm}`,
+			embeds: [caseEmbed(c)],
+			components: caseButtons(c),
+		});
+	} catch (err) {
+		console.error(err);
+		return i.editReply(`Something went wrong: ${err.message}`);
+	}
+}
+
+// ---------- /say: anyone can use it ----------
+
+const sayLast = new Map(); // user id -> time of their last /say (a short cooldown stops spamming)
+async function handleSay(i) {
+	const text = i.options.getString('message', true).trim();
+	if (text.length < 3) return deny(i, 'Your message must be at least 3 characters long.');
+	const now = Date.now();
+	if (now - (sayLast.get(i.user.id) || 0) < 5000) return deny(i, 'Please wait a few seconds before using /say again.');
+	sayLast.set(i.user.id, now);
+	const embed = new EmbedBuilder()
+		.setColor(0x5865f2)
+		.setDescription(text)
+		.setFooter({ text: `Sent by ${i.user.username}.` });
+	return i.reply({ embeds: [embed], allowedMentions: { parse: [] } }); // never pings anyone
+}
+
+function handleCommand(i) {
+	if (i.commandName === 'case') return handleCaseLookup(i);
+	if (i.commandName === 'newcase') return handleNewCase(i);
+	if (i.commandName === 'say') return handleSay(i);
 }
 
 // ---------- buttons ----------
@@ -429,7 +491,7 @@ async function handleModal(i) {
 
 client.on('interactionCreate', async (i) => {
 	try {
-		if (i.isChatInputCommand()) return await handleCaseCommand(i);
+		if (i.isChatInputCommand()) return await handleCommand(i);
 		if (i.isButton()) return await handleButton(i);
 		if (i.isModalSubmit()) return await handleModal(i);
 	} catch (err) {
@@ -496,8 +558,23 @@ client.once('clientReady', async () => {
 				.setDMPermission(false)
 				.addIntegerOption((o) => o.setName('number').setDescription('The case number').setMinValue(1).setRequired(true))
 				.toJSON(),
+			new SlashCommandBuilder()
+				.setName('newcase')
+				.setDescription('Create a kick or ban case (only records it, does not punish in the game)')
+				.setDMPermission(false)
+				.addStringOption((o) => o.setName('type').setDescription('Kick or ban').setRequired(true)
+					.addChoices({ name: 'Kick', value: 'kick' }, { name: 'Ban', value: 'ban' }))
+				.addStringOption((o) => o.setName('username').setDescription('Roblox username of the player').setMinLength(3).setMaxLength(20).setRequired(true))
+				.addStringOption((o) => o.setName('reason').setDescription('The reason').setMinLength(1).setMaxLength(300).setRequired(true))
+				.toJSON(),
+			new SlashCommandBuilder()
+				.setName('say')
+				.setDescription('Send a message as the bot')
+				.setDMPermission(false)
+				.addStringOption((o) => o.setName('message').setDescription('What to say (at least 3 characters)').setMinLength(3).setMaxLength(1000).setRequired(true))
+				.toJSON(),
 		]);
-		console.log('The /case command is ready.');
+		console.log('The /case, /newcase and /say commands are ready.');
 	} catch (err) {
 		console.error('COMMAND PROBLEM: could not add /case (' + err.message + '). Invite the bot again with the "applications.commands" scope ticked.');
 	}
