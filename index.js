@@ -36,6 +36,8 @@ const GREEN = 0x2ecc71;
 const RED = 0xe74c3c;
 const YELLOW = 0xf1c40f;
 const GREY = 0x95a5a6;
+const ORANGE = 0xe67e22;
+const TYPE_COLOR = { kick: YELLOW, ban: RED, warn: ORANGE };
 const DIVIDER = '━━━━━━━━━━━━━━━━━━━━';
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -90,9 +92,10 @@ function voidCase(n, by) {
 function findEscalation(n) {
 	return Object.values(db.cases).find((x) => x.escalatedFrom === n && !x.voided) || null;
 }
+const VERB = { kick: 'kicked', ban: 'banned', warn: 'warned' };
 function caseLines(c) {
 	const lines = [
-		`${c.username} was ${c.type === 'kick' ? 'kicked' : 'banned'} for ${c.reason} by ${c.staffName}`,
+		`${c.username} was ${VERB[c.type]} for ${c.reason} by ${c.staffName}`,
 		DIVIDER,
 		`**Type:** ${cap(c.type)}`,
 		`**Username:** ${c.username}`,
@@ -222,6 +225,7 @@ async function onEvent(ev) {
 	const row = new ActionRowBuilder().addComponents(
 		new ButtonBuilder().setCustomId(`kick|${userId}|${username}`).setLabel('Kick').setStyle(ButtonStyle.Primary),
 		new ButtonBuilder().setCustomId(`ban|${userId}|${username}`).setLabel('Ban').setStyle(ButtonStyle.Danger),
+		new ButtonBuilder().setCustomId(`warn|${userId}|${username}`).setLabel('Warn').setStyle(ButtonStyle.Secondary),
 	);
 	await logChannel.send({ embeds: [embed], components: [row] });
 }
@@ -255,13 +259,16 @@ async function robloxBan(userId, reason, staff) {
 	if (!r.ok) throw new Error(`Roblox ban ${r.status}: ${await r.text()}`);
 }
 
-// ---------- staff log webhook ----------
+// ---------- staff log ----------
+
+// The channel of the staff log webhook, opened at start-up. The bot posts the log itself (so it can carry a Warn button).
+// If the bot can't use that channel, the plain webhook is used instead (no button).
+let staffLogChannel = null;
 
 async function staffLog(c) {
-	const kicked = c.type === 'kick';
-	const embed = baseEmbed(kicked ? 'FLR I Kick Log' : 'FLR I Ban Log', kicked ? YELLOW : RED, c.userId)
+	const embed = baseEmbed(`FLR I ${cap(c.type)} Log`, TYPE_COLOR[c.type], c.userId)
 		.setDescription([
-			`${c.username} was ${kicked ? 'kicked' : 'banned'} for ${c.reason} by ${c.staffName}`,
+			`${c.username} was ${VERB[c.type]} for ${c.reason} by ${c.staffName}`,
 			DIVIDER,
 			`**Case:** ${c.number}`,
 			`**Username:** ${c.username}`,
@@ -269,6 +276,20 @@ async function staffLog(c) {
 			`**Reason:** ${c.reason}`,
 			`**Staff:** ${c.staffName}`,
 		].join('\n'));
+	if (staffLogChannel) {
+		try {
+			const payload = { embeds: [embed] };
+			if (c.type !== 'warn') { // kick and ban logs get a Warn button
+				payload.components = [new ActionRowBuilder().addComponents(
+					new ButtonBuilder().setCustomId(`warn|${c.userId}|${c.username}`).setLabel('Warn').setStyle(ButtonStyle.Secondary),
+				)];
+			}
+			await staffLogChannel.send(payload);
+			return;
+		} catch (err) {
+			console.warn('Could not post the staff log as the bot, using the webhook instead:', err.message);
+		}
+	}
 	const r = await fetch(env.STAFF_LOG_WEBHOOK_URL, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
@@ -285,8 +306,9 @@ async function dmPunished(c) {
 	if (!info || !info.inServer) return "I couldn't DM them (they aren't in the Discord, or Bloxlink doesn't know them).";
 	try {
 		const user = await client.users.fetch(info.id);
+		const what = c.type === 'warn' ? 'Warned in' : `${cap(VERB[c.type])} from`;
 		await user.send(
-			`You have been ${c.type === 'kick' ? 'Kicked' : 'Banned'} from Flamingo Land Roblox's in-game server by ${c.staffName} for ${c.reason}. ` +
+			`You have been ${what} Flamingo Land Roblox's in-game server by ${c.staffName} for ${c.reason}. ` +
 			`Feel free to appeal the decision in our Discord. Case number: ${c.number}.`,
 		);
 		return 'They were sent a DM.';
@@ -333,13 +355,20 @@ async function doBan(i, userId, username, reason, escalatedFrom) {
 	return c;
 }
 
+// a warning: just a case (plus the staff log and a DM); nothing happens to the player in the game
+async function doWarn(i, userId, username, reason) {
+	const c = createCase({ type: 'warn', userId: String(userId), username, reason, staffId: i.user.id, staffName: i.user.username });
+	await staffLog(c);
+	return c;
+}
+
 // ---------- case embed ----------
 
 function caseEmbed(c) {
 	const e = new EmbedBuilder()
 		.setAuthor({ name: 'FLR I Cases' })
 		.setTitle(`FLR I Case ${c.number}`)
-		.setColor(c.voided ? GREY : c.type === 'kick' ? YELLOW : RED)
+		.setColor(c.voided ? GREY : TYPE_COLOR[c.type])
 		.setThumbnail(headshot(c.userId))
 		.setDescription(caseLines(c).join('\n'))
 		.setTimestamp(c.time * 1000);
@@ -399,7 +428,7 @@ async function lookupRobloxUser(name) {
 
 async function handleNewCase(i) {
 	const type = i.options.getString('type', true);
-	if (type !== 'kick' && type !== 'ban') return;
+	if (type !== 'kick' && type !== 'ban' && type !== 'warn') return;
 	if (!allowed(i.member, type)) return deny(i, `You don't have permission to create ${type} cases.`);
 	const username = i.options.getString('username', true).trim();
 	const reason = i.options.getString('reason', true).trim();
@@ -487,7 +516,8 @@ async function handleCaseHistory(i) {
 
 		const MAX = 20;
 		const kicks = list.filter((c) => c.type === 'kick').length;
-		const bans = list.length - kicks;
+		const bans = list.filter((c) => c.type === 'ban').length;
+		const warns = list.filter((c) => c.type === 'warn').length;
 		const voided = list.filter((c) => c.voided).length;
 		const rows = list.slice(0, MAX).map((c) => {
 			const reason = c.reason.length > 70 ? c.reason.slice(0, 67) + '...' : c.reason;
@@ -497,7 +527,7 @@ async function handleCaseHistory(i) {
 		const description = [
 			`**Username:** ${list[0].username}`,
 			`**User ID:** ${userId}`,
-			`**Cases:** ${list.length} (${kicks} kick${kicks === 1 ? '' : 's'}, ${bans} ban${bans === 1 ? '' : 's'}, ${voided} voided)`,
+			`**Cases:** ${list.length} (${warns} warning${warns === 1 ? '' : 's'}, ${kicks} kick${kicks === 1 ? '' : 's'}, ${bans} ban${bans === 1 ? '' : 's'}, ${voided} voided)`,
 			DIVIDER,
 			...rows,
 			...(list.length > MAX ? ['', `Showing the newest ${MAX} of ${list.length}. Use /case to open an older one.`] : []),
@@ -600,7 +630,63 @@ async function handleTesterHistory(i) {
 	}
 }
 
+// ---------- /kick /warn /ban ----------
+// Each takes either a Roblox username or a Discord user (one of the two) plus a reason, and makes a case.
+// Kick and ban really kick / ban the player (a kick only works if they are in the game right now); warn only makes the case.
+
+async function lookupRobloxName(id) {
+	const r = await fetch(`https://users.roblox.com/v1/users/${id}`);
+	if (!r.ok) return null;
+	const d = await r.json();
+	return d.name || null;
+}
+
+// -> { userId, username } or { error }
+async function resolveTarget(i) {
+	const robloxName = (i.options.getString('username') || '').trim();
+	const discordUser = i.options.getUser('discord_username');
+	if (!robloxName && !discordUser) return { error: 'Fill in either username (their Roblox name) or discord_username.' };
+	if (robloxName && discordUser) return { error: 'Fill in just one of them, not both.' };
+	if (robloxName) {
+		if (!/^\w{3,20}$/.test(robloxName)) return { error: "That doesn't look like a Roblox username." };
+		const u = await lookupRobloxUser(robloxName);
+		if (!u) return { error: `I couldn't find a Roblox user called ${robloxName}.` };
+		return { userId: u.id, username: u.name };
+	}
+	const id = await robloxIdFromDiscord(discordUser.id);
+	if (!id) return { error: `Bloxlink doesn't have a Roblox account linked to ${discordUser.username}.` };
+	const name = await lookupRobloxName(id);
+	if (!name) return { error: "I couldn't look up that Roblox account." };
+	return { userId: id, username: name };
+}
+
+async function handlePunish(i, type) {
+	if (!allowed(i.member, type)) return deny(i, `You don't have permission to ${type} players.`);
+	const reason = i.options.getString('reason', true).trim();
+	if (!reason) return deny(i, 'You must give a reason.');
+	await i.deferReply({ flags: MessageFlags.Ephemeral });
+	try {
+		const t = await resolveTarget(i);
+		if (t.error) return i.editReply(t.error);
+		if (type === 'kick') {
+			const c = await doKick(i, t.userId, t.username, reason);
+			if (!c) return i.editReply(`${t.username} isn't in the game right now, so nobody was kicked.`);
+			return i.editReply(`${t.username} has been kicked. Case ${c.number}. ${await dmPunished(c)}`);
+		}
+		if (type === 'warn') {
+			const c = await doWarn(i, t.userId, t.username, reason);
+			return i.editReply(`${t.username} has been warned. Case ${c.number}. ${await dmPunished(c)}`);
+		}
+		const c = await doBan(i, t.userId, t.username, reason);
+		return i.editReply(`${t.username} has been banned. Case ${c.number}. ${await dmPunished(c)}`);
+	} catch (err) {
+		console.error(err);
+		return i.editReply(`Something went wrong: ${err.message}`);
+	}
+}
+
 function handleCommand(i) {
+	if (i.commandName === 'kick' || i.commandName === 'warn' || i.commandName === 'ban') return handlePunish(i, i.commandName);
 	if (i.commandName === 'testerhistory') return handleTesterHistory(i);
 	if (i.commandName === 'casehistory') return handleCaseHistory(i);
 	if (i.commandName === 'case') return handleCaseLookup(i);
@@ -613,7 +699,7 @@ function handleCommand(i) {
 async function handleButton(i) {
 	const [action, a, b] = i.customId.split('|');
 
-	if (action === 'kick' || action === 'ban') { // a = user id, b = username (from a join/leave log)
+	if (action === 'kick' || action === 'ban' || action === 'warn') { // a = user id, b = username (from a log)
 		if (!allowed(i.member, action)) return deny(i, `You don't have permission to use the ${cap(action)} button.`);
 		return i.showModal(reasonModal(`${action}m|${a}|${b}`, `${cap(action)} ${b}`));
 	}
@@ -644,8 +730,8 @@ async function handleModal(i) {
 	const [kind, a, b] = i.customId.split('|');
 	const reason = i.fields.getTextInputValue('reason').trim();
 
-	if (kind === 'kickm' || kind === 'banm') { // a = user id, b = username
-		const action = kind === 'kickm' ? 'kick' : 'ban';
+	if (kind === 'kickm' || kind === 'banm' || kind === 'warnm') { // a = user id, b = username
+		const action = kind.slice(0, -1);
 		if (!allowed(i.member, action)) return deny(i, `You don't have permission to ${action} players.`);
 		if (!reason) return deny(i, 'You must give a reason.');
 		await i.deferReply({ flags: MessageFlags.Ephemeral });
@@ -654,6 +740,10 @@ async function handleModal(i) {
 				const c = await doKick(i, a, b, reason);
 				if (!c) return i.editReply(`${b} isn't in the game right now, so nobody was kicked.`);
 				return i.editReply(`${b} has been kicked. Case ${c.number}. ${await dmPunished(c)}`);
+			}
+			if (action === 'warn') {
+				const c = await doWarn(i, a, b, reason);
+				return i.editReply(`${b} has been warned. Case ${c.number}. ${await dmPunished(c)}`);
 			}
 			const c = await doBan(i, a, b, reason);
 			return i.editReply(`${b} has been banned. Case ${c.number}. ${await dmPunished(c)}`);
@@ -738,6 +828,14 @@ client.once('clientReady', async () => {
 		step = 'opening the log channel (is the bot in your server and able to see it?)';
 		logChannel = await client.channels.fetch(info.channel_id);
 		console.log(`Ready as ${client.user.tag}, posting logs in #${logChannel.name}`);
+		// the staff log channel (kick / ban / warn logs), so the bot can post them with a Warn button
+		try {
+			const sInfo = await (await fetch(env.STAFF_LOG_WEBHOOK_URL)).json();
+			staffLogChannel = await client.channels.fetch(sInfo.channel_id);
+			console.log(`Staff logs will be posted in #${staffLogChannel.name}, with a Warn button.`);
+		} catch (err) {
+			console.warn('Could not open the staff log channel as the bot, so staff logs use the webhook (no Warn button): ' + err.message);
+		}
 	} catch (err) {
 		console.error(`STARTUP PROBLEM while ${step}: ${err.message}`);
 		return;
@@ -755,7 +853,7 @@ client.once('clientReady', async () => {
 				.setDescription('Create a kick or ban case (only records it, does not punish in the game)')
 				.setDMPermission(false)
 				.addStringOption((o) => o.setName('type').setDescription('Kick or ban').setRequired(true)
-					.addChoices({ name: 'Kick', value: 'kick' }, { name: 'Ban', value: 'ban' }))
+					.addChoices({ name: 'Kick', value: 'kick' }, { name: 'Ban', value: 'ban' }, { name: 'Warn', value: 'warn' }))
 				.addStringOption((o) => o.setName('username').setDescription('Roblox username of the player').setMinLength(3).setMaxLength(20).setRequired(true))
 				.addStringOption((o) => o.setName('reason').setDescription('The reason').setMinLength(1).setMaxLength(300).setRequired(true))
 				.toJSON(),
@@ -766,6 +864,19 @@ client.once('clientReady', async () => {
 				.addUserOption((o) => o.setName('case_by_discord').setDescription('Find their cases by Discord user'))
 				.addStringOption((o) => o.setName('case_by_roblox').setDescription('Find their cases by Roblox username').setMinLength(3).setMaxLength(20))
 				.toJSON(),
+			...[
+				['kick', 'Kick a player out of the game and make a case'],
+				['warn', 'Warn a player and make a case'],
+				['ban', 'Ban a player from the game and make a case'],
+			].map(([name, description]) => new SlashCommandBuilder()
+				.setName(name)
+				.setDescription(description)
+				.setDMPermission(false)
+				// Discord wants required options first
+				.addStringOption((o) => o.setName('reason').setDescription('The reason').setMinLength(1).setMaxLength(300).setRequired(true))
+				.addStringOption((o) => o.setName('username').setDescription("Their Roblox username (fill in this OR discord_username)").setMinLength(3).setMaxLength(20))
+				.addUserOption((o) => o.setName('discord_username').setDescription('Their Discord user (fill in this OR username)'))
+				.toJSON()),
 			new SlashCommandBuilder()
 				.setName('testerhistory')
 				.setDescription('Show when each game tester was last in the game')
@@ -778,7 +889,7 @@ client.once('clientReady', async () => {
 				.addStringOption((o) => o.setName('message').setDescription('What to say (at least 3 characters)').setMinLength(3).setMaxLength(1000).setRequired(true))
 				.toJSON(),
 		]);
-		console.log('The /case, /casehistory, /newcase, /testerhistory and /say commands are ready.');
+		console.log('The /kick, /warn, /ban, /case, /casehistory, /newcase, /testerhistory and /say commands are ready.');
 	} catch (err) {
 		console.error('COMMAND PROBLEM: could not add /case (' + err.message + '). Invite the bot again with the "applications.commands" scope ticked.');
 	}
