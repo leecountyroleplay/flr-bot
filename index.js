@@ -73,12 +73,14 @@ function saveCases() {
 }
 // The next number is taken and saved in one step (Node runs one thing at a time), so two cases can never share a number.
 function createCase(data) {
-	const number = db.next++;
+	const number = data.number || db.next++; // data.number = a number reserved earlier with reserveNumber()
 	const c = { ...data, number, time: Math.floor(Date.now() / 1000), voided: false };
 	db.cases[number] = c;
 	saveCases();
 	return c;
 }
+// Take a case number now (so the player can be told it before the case exists). Only wasted if the kick then fails.
+const reserveNumber = () => db.next++;
 const getCase = (n) => db.cases[n] || null;
 function voidCase(n, by) {
 	const c = db.cases[n];
@@ -336,21 +338,25 @@ function onResult(data) {
 // returns the new case, or null if the player wasn't in the game
 async function doKick(i, userId, username, reason) {
 	const staffName = i.user.username;
-	const result = waitForResult(`kick:${userId}`, 10000);
-	await publish({ action: 'kick', userId: Number(userId), username, reason, staff: staffName });
+	const number = reserveNumber();
+	const result = waitForResult(`kick:${userId}`, 20000);
+	await publish({ action: 'kick', userId: Number(userId), username, reason, staff: staffName, caseNumber: number });
 	const r = await result;
 	if (!r || !r.success) return null;
-	const c = createCase({ type: 'kick', userId: String(userId), username, reason, staffId: i.user.id, staffName });
+	const c = createCase({ type: 'kick', userId: String(userId), username, reason, staffId: i.user.id, staffName, number });
 	await staffLog(c);
 	return c;
 }
 
 async function doBan(i, userId, username, reason, escalatedFrom) {
 	const staffName = i.user.username;
+	const number = reserveNumber();
+	// the game shows "You are being banned..." and removes them after 5 seconds, so the Roblox ban waits for that
+	const told = await publish({ action: 'ban', userId: Number(userId), username, reason, staff: staffName, caseNumber: number })
+		.then(() => true, (e) => { console.warn('Could not tell the game to remove the player:', e.message); return false; });
+	if (told) await new Promise((r) => setTimeout(r, 6000));
 	await robloxBan(userId, reason, staffName);
-	await publish({ action: 'ban', userId: Number(userId), username, reason, staff: staffName })
-		.catch((e) => console.warn('Could not tell the game to remove the player:', e.message));
-	const c = createCase({ type: 'ban', userId: String(userId), username, reason, staffId: i.user.id, staffName, escalatedFrom });
+	const c = createCase({ type: 'ban', userId: String(userId), username, reason, staffId: i.user.id, staffName, escalatedFrom, number });
 	await staffLog(c);
 	return c;
 }
@@ -359,6 +365,9 @@ async function doBan(i, userId, username, reason, escalatedFrom) {
 async function doWarn(i, userId, username, reason) {
 	const c = createCase({ type: 'warn', userId: String(userId), username, reason, staffId: i.user.id, staffName: i.user.username });
 	await staffLog(c);
+	// if they are in the game, they get the bottom-right notice too
+	await publish({ action: 'warn', userId: Number(userId), username, reason, staff: i.user.username, caseNumber: c.number })
+		.catch((e) => console.warn('Could not tell the game about the warning:', e.message));
 	return c;
 }
 
@@ -801,6 +810,18 @@ const server = http.createServer((req, res) => {
 				await onEvent(data);
 			} else if (req.url === '/result') {
 				onResult(data);
+			} else if (req.url === '/ingame') {
+				// a /kick /warn /ban typed in the game: make the case, log it, DM them, and hand the case number back
+				if (!['kick', 'warn', 'ban'].includes(data.action)) throw new Error('bad action');
+				const c = createCase({
+					type: data.action, userId: String(data.userId), username: String(data.username),
+					reason: String(data.reason || 'No reason given').slice(0, 300),
+					staffId: null, staffName: String(data.staff || 'a staff member'), viaGame: true,
+				});
+				await staffLog(c);
+				const dm = await dmPunished(c).catch(() => '');
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				return res.end(JSON.stringify({ caseNumber: c.number, dm }));
 			} else {
 				res.writeHead(404);
 				return res.end();
