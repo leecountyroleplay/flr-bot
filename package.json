@@ -1,16 +1,1 @@
-{
-  "name": "flr-bot",
-  "version": "1.0.0",
-  "private": true,
-  "main": "index.js",
-  "scripts": {
-    "start": "node index.js",
-    "start:local": "node --env-file=.env index.js"
-  },
-  "dependencies": {
-    "discord.js": "^14.22.1"
-  },
-  "engines": {
-    "node": ">=20.6"
-  }
-}
+
