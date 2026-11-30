@@ -30,6 +30,7 @@ if (missing.length) {
 const KICK_ROLES = ['1570634583907508244', '1570634563984695489'];
 const BAN_ROLES = ['1570634583907508244'];
 
+const BLACKLIST_ROLE = '1572940235166322740'; // given to blacklisted people
 const TOPIC = 'FLRModeration'; // must match the topic in the game's ModerationBridge script
 const AUTHOR = 'FLR I Game Logs';
 const GREEN = 0x2ecc71;
@@ -47,7 +48,7 @@ const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
 const DATA_DIR = env.DATA_DIR || env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'cases.json');
-let db = { next: 1, cases: {}, seen: {}, trackingSince: null };
+let db = { next: 1, cases: {}, seen: {}, trackingSince: null, blacklist: { servers: {}, players: [] } };
 
 function loadCases() {
 	fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -61,6 +62,7 @@ function loadCases() {
 	}
 	// older files don't have these yet
 	if (!db.seen) db.seen = {};
+	if (!db.blacklist) db.blacklist = { servers: {}, players: [] };
 	if (!db.trackingSince) {
 		db.trackingSince = Math.floor(Date.now() / 1000); // when the bot began recording joins and leaves
 		saveCases();
@@ -303,16 +305,24 @@ async function staffLog(c) {
 // ---------- DM to the punished player ----------
 
 // Only works if Bloxlink links them to a Discord account that is in our server and their DMs are open.
+// the style of every alert DM: same author and banner as the join / leave logs
+function dmEmbed(title, color, text) {
+	const e = new EmbedBuilder().setAuthor({ name: AUTHOR }).setTitle(title).setColor(color).setDescription(text).setTimestamp();
+	if (env.BANNER_URL) e.setImage(env.BANNER_URL);
+	return e;
+}
+
 async function dmPunished(c) {
 	const info = await discordInfo(c.userId);
 	if (!info || !info.inServer) return "I couldn't DM them (they aren't in the Discord, or Bloxlink doesn't know them).";
 	try {
 		const user = await client.users.fetch(info.id);
 		const what = c.type === 'warn' ? 'Warned in' : `${cap(VERB[c.type])} from`;
-		await user.send(
+		await user.send({ embeds: [dmEmbed(
+			`FLR I ${cap(c.type)} Alert`, TYPE_COLOR[c.type],
 			`You have been ${what} Flamingo Land Roblox's in-game server by ${c.staffName} for ${c.reason}. ` +
 			`Feel free to appeal the decision in our Discord. Case number: ${c.number}.`,
-		);
+		)] });
 		return 'They were sent a DM.';
 	} catch (err) {
 		return "I couldn't DM them (their DMs are closed).";
@@ -694,7 +704,184 @@ async function handlePunish(i, type) {
 	}
 }
 
+// ---------- blacklists ----------
+// /blacklistplayer: a Discord user and / or a Roblox user. /blacklistserver: a Discord server id (the bot has to be in that
+// server to see who is in it). Anyone in (or joining) our server who matches gets the blacklist role and a DM.
+
+async function applyBlacklist(member, reason, staffName) {
+	if (!member || member.user.bot || member.roles.cache.has(BLACKLIST_ROLE)) return false;
+	try {
+		await member.roles.add(BLACKLIST_ROLE, `Blacklisted: ${reason}`.slice(0, 400));
+	} catch (err) {
+		console.warn(`Could not give the blacklist role to ${member.user.username} (is the bot's role above it?): ${err.message}`);
+		return false;
+	}
+	await member.send({ embeds: [dmEmbed(
+		'FLR I Blacklist Alert', RED,
+		`You have been Blacklisted from Flamingo Land Roblox's Discord server by ${staffName} for ${reason}. ` +
+		`Feel free to appeal the decision by contacting our staff team.`,
+	)] }).catch(() => {});
+	return true;
+}
+
+// -> { reason, staffName } if this member is blacklisted, else null
+async function blacklistMatch(member) {
+	const players = db.blacklist.players;
+	const byDiscord = players.find((p) => p.discordId === member.id);
+	if (byDiscord) return byDiscord;
+	if (players.some((p) => p.robloxId)) {
+		try {
+			const rid = await robloxIdFromDiscord(member.id);
+			const byRoblox = rid && players.find((p) => p.robloxId === rid);
+			if (byRoblox) return byRoblox;
+		} catch (err) { /* Bloxlink problem: skip this check */ }
+	}
+	for (const [serverId, info] of Object.entries(db.blacklist.servers)) {
+		const g = client.guilds.cache.get(serverId);
+		if (!g) continue; // the bot isn't in that server, so it can't see who is in it
+		if (await g.members.fetch(member.id).catch(() => null)) {
+			return { reason: `being in a blacklisted server (${info.reason})`, staffName: info.staffName };
+		}
+	}
+	return null;
+}
+
+async function checkMember(member) {
+	const m = await blacklistMatch(member);
+	return m ? applyBlacklist(member, m.reason, m.staffName) : false;
+}
+
+async function handleBlacklistPlayer(i) {
+	if (!hasRole(i.member, BAN_ROLES)) return deny(i, "You don't have permission to blacklist players.");
+	const robloxName = (i.options.getString('roblox_user') || '').trim();
+	const discordUser = i.options.getUser('discord_user');
+	const idText = (i.options.getString('user_id') || '').trim();
+	const reason = i.options.getString('reason', true).trim();
+	if (!robloxName && !discordUser && !idText) return deny(i, 'Fill in discord_user, roblox_user or user_id (at least one).');
+	if (idText && !/^\d{15,25}$/.test(idText)) return deny(i, "That doesn't look like a Discord user id (it's a long number).");
+	if (!reason) return deny(i, 'You must give a reason.');
+	await i.deferReply({ flags: MessageFlags.Ephemeral });
+	try {
+		const entry = { reason, staffName: i.user.username, staffId: i.user.id, time: Math.floor(Date.now() / 1000) };
+		let who = [];
+		if (discordUser) { entry.discordId = discordUser.id; who.push(`Discord ${discordUser.username}`); }
+		else if (idText) { entry.discordId = idText; who.push(`Discord ID ${idText}`); }
+		if (robloxName) {
+			if (!/^\w{3,20}$/.test(robloxName)) return i.editReply("That doesn't look like a Roblox username.");
+			const u = await lookupRobloxUser(robloxName);
+			if (!u) return i.editReply(`I couldn't find a Roblox user called ${robloxName}.`);
+			entry.robloxId = String(u.id);
+			entry.robloxName = u.name;
+			who.push(`Roblox ${u.name}`);
+		}
+		db.blacklist.players.push(entry);
+		saveCases();
+		// anyone already in the server who matches
+		const found = new Set();
+		if (entry.discordId) found.add(entry.discordId);
+		if (entry.robloxId) {
+			const info = await discordInfo(entry.robloxId);
+			if (info && info.inServer) found.add(info.id);
+		}
+		let applied = 0;
+		for (const id of found) {
+			const m = await guild.members.fetch(id).catch(() => null);
+			if (m && await applyBlacklist(m, reason, i.user.username)) applied++;
+		}
+		return i.editReply(`Blacklisted ${who.join(' / ')}. ${applied ? `${applied} member${applied === 1 ? '' : 's'} already in the server got the role and a DM.` : "They aren't in the server right now; they will get the role when they join."}`);
+	} catch (err) {
+		console.error(err);
+		return i.editReply(`Something went wrong: ${err.message}`);
+	}
+}
+
+async function handleBlacklistServer(i) {
+	if (!hasRole(i.member, BAN_ROLES)) return deny(i, "You don't have permission to blacklist servers.");
+	const serverId = i.options.getString('serverid', true).trim();
+	const reason = i.options.getString('reason', true).trim();
+	if (!/^\d{15,25}$/.test(serverId)) return deny(i, "That doesn't look like a Discord server id (it's a long number).");
+	if (serverId === guild.id) return deny(i, "You can't blacklist this server.");
+	if (!reason) return deny(i, 'You must give a reason.');
+	await i.deferReply({ flags: MessageFlags.Ephemeral });
+	try {
+		db.blacklist.servers[serverId] = { reason, staffName: i.user.username, staffId: i.user.id, time: Math.floor(Date.now() / 1000) };
+		saveCases();
+		const g = client.guilds.cache.get(serverId);
+		if (!g) {
+			return i.editReply(`Server ${serverId} is blacklisted, but I'm not in that server, so I can't see who is in it. Add the bot to it for the blacklist to take effect.`);
+		}
+		await g.members.fetch();
+		await guild.members.fetch();
+		let applied = 0;
+		for (const m of guild.members.cache.values()) {
+			if (g.members.cache.has(m.id) && await applyBlacklist(m, `being in a blacklisted server (${reason})`, i.user.username)) applied++;
+		}
+		return i.editReply(`Blacklisted ${g.name}. ${applied} member${applied === 1 ? '' : 's'} already in the server got the role and a DM. Anyone from it who joins later will too.`);
+	} catch (err) {
+		console.error(err);
+		return i.editReply(`Something went wrong: ${err.message}`);
+	}
+}
+
+async function handleBlacklistRemove(i) {
+	if (!hasRole(i.member, BAN_ROLES)) return deny(i, "You don't have permission to remove blacklists.");
+	const serverId = (i.options.getString('serverid') || '').trim();
+	const username = (i.options.getString('username') || '').trim();
+	const userId = (i.options.getString('user_id') || '').trim();
+	const given = [serverId, username, userId].filter(Boolean).length;
+	if (given === 0) return deny(i, 'Fill in serverid, username or user_id.');
+	if (given > 1) return deny(i, 'Fill in just one of them.');
+	await i.deferReply({ flags: MessageFlags.Ephemeral });
+	try {
+		const affected = new Set(); // Discord ids that may no longer be blacklisted
+		let what;
+		if (serverId) {
+			if (!db.blacklist.servers[serverId]) return i.editReply("That server isn't blacklisted.");
+			delete db.blacklist.servers[serverId];
+			const g = client.guilds.cache.get(serverId);
+			if (g) {
+				await g.members.fetch().catch(() => {});
+				for (const id of g.members.cache.keys()) affected.add(id);
+			}
+			what = `server ${serverId}`;
+		} else {
+			const lower = username.toLowerCase();
+			const hits = db.blacklist.players.filter((p) => (username ? (p.robloxName || '').toLowerCase() === lower : p.discordId === userId));
+			if (hits.length === 0) return i.editReply(`Nobody blacklisted matches ${username || userId}.`);
+			db.blacklist.players = db.blacklist.players.filter((p) => !hits.includes(p));
+			for (const p of hits) {
+				if (p.discordId) affected.add(p.discordId);
+				if (p.robloxId) {
+					const info = await discordInfo(p.robloxId);
+					if (info && info.inServer) affected.add(info.id);
+				}
+			}
+			what = username ? `Roblox user ${username}` : `Discord ID ${userId}`;
+		}
+		saveCases();
+		// take the role off anyone who is no longer blacklisted for any reason
+		let freed = 0;
+		for (const id of affected) {
+			const m = await guild.members.fetch(id).catch(() => null);
+			if (!m || !m.roles.cache.has(BLACKLIST_ROLE)) continue;
+			if (await blacklistMatch(m)) continue;
+			if (await m.roles.remove(BLACKLIST_ROLE, 'Blacklist removed').then(() => true, () => false)) freed++;
+		}
+		return i.editReply(`Removed the blacklist on ${what}. ${freed} member${freed === 1 ? '' : 's'} had the blacklist role taken off.`);
+	} catch (err) {
+		console.error(err);
+		return i.editReply(`Something went wrong: ${err.message}`);
+	}
+}
+
+client.on('guildMemberAdd', (member) => {
+	if (guild && member.guild.id === guild.id) checkMember(member).catch((err) => console.warn('Blacklist check failed:', err.message));
+});
+
 function handleCommand(i) {
+	if (i.commandName === 'blacklistremove') return handleBlacklistRemove(i);
+	if (i.commandName === 'blacklistplayer') return handleBlacklistPlayer(i);
+	if (i.commandName === 'blacklistserver') return handleBlacklistServer(i);
 	if (i.commandName === 'kick' || i.commandName === 'warn' || i.commandName === 'ban') return handlePunish(i, i.commandName);
 	if (i.commandName === 'testerhistory') return handleTesterHistory(i);
 	if (i.commandName === 'casehistory') return handleCaseHistory(i);
@@ -810,6 +997,19 @@ const server = http.createServer((req, res) => {
 				await onEvent(data);
 			} else if (req.url === '/result') {
 				onResult(data);
+			} else if (req.url === '/blacklisted') {
+				// the game asks this when someone joins: is this Roblox account blacklisted?
+				const rid = String(data.userId);
+				let hit = db.blacklist.players.some((p) => p.robloxId === rid);
+				if (!hit && guild) {
+					const info = await discordInfo(rid); // their linked Discord account, if they are in our server
+					if (info && info.inServer) {
+						const m = await guild.members.fetch(info.id).catch(() => null);
+						hit = !!m && (m.roles.cache.has(BLACKLIST_ROLE) || db.blacklist.players.some((p) => p.discordId === m.id));
+					}
+				}
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				return res.end(JSON.stringify({ blacklisted: hit }));
 			} else if (req.url === '/ingame') {
 				// a /kick /warn /ban typed in the game: make the case, log it, DM them, and hand the case number back
 				if (!['kick', 'warn', 'ban'].includes(data.action)) throw new Error('bad action');
@@ -904,13 +1104,37 @@ client.once('clientReady', async () => {
 				.setDMPermission(false)
 				.toJSON(),
 			new SlashCommandBuilder()
+				.setName('blacklistserver')
+				.setDescription('Blacklist a Discord server: its members get the blacklist role here')
+				.setDMPermission(false)
+				.addStringOption((o) => o.setName('serverid').setDescription('The Discord server id').setMinLength(15).setMaxLength(25).setRequired(true))
+				.addStringOption((o) => o.setName('reason').setDescription('The reason').setMinLength(1).setMaxLength(300).setRequired(true))
+				.toJSON(),
+			new SlashCommandBuilder()
+				.setName('blacklistplayer')
+				.setDescription('Blacklist a player (fill in discord_user and / or roblox_user)')
+				.setDMPermission(false)
+				.addStringOption((o) => o.setName('reason').setDescription('The reason').setMinLength(1).setMaxLength(300).setRequired(true))
+				.addUserOption((o) => o.setName('discord_user').setDescription('Their Discord user'))
+				.addStringOption((o) => o.setName('roblox_user').setDescription('Their Roblox username').setMinLength(3).setMaxLength(20))
+				.addStringOption((o) => o.setName('user_id').setDescription('Their Discord user ID (works even if they have not joined yet)').setMinLength(15).setMaxLength(25))
+				.toJSON(),
+			new SlashCommandBuilder()
+				.setName('blacklistremove')
+				.setDescription('Remove a blacklist (fill in just one of the three)')
+				.setDMPermission(false)
+				.addStringOption((o) => o.setName('serverid').setDescription('A blacklisted Discord server id').setMinLength(15).setMaxLength(25))
+				.addStringOption((o) => o.setName('username').setDescription('A blacklisted Roblox username').setMinLength(3).setMaxLength(20))
+				.addStringOption((o) => o.setName('user_id').setDescription('A blacklisted Discord user ID').setMinLength(15).setMaxLength(25))
+				.toJSON(),
+			new SlashCommandBuilder()
 				.setName('say')
 				.setDescription('Send a message as the bot')
 				.setDMPermission(false)
 				.addStringOption((o) => o.setName('message').setDescription('What to say (at least 3 characters)').setMinLength(3).setMaxLength(1000).setRequired(true))
 				.toJSON(),
 		]);
-		console.log('The /kick, /warn, /ban, /case, /casehistory, /newcase, /testerhistory and /say commands are ready.');
+		console.log('The /blacklistremove, /blacklistserver, /blacklistplayer, /kick, /warn, /ban, /case, /casehistory, /newcase, /testerhistory and /say commands are ready.');
 	} catch (err) {
 		console.error('COMMAND PROBLEM: could not add /case (' + err.message + '). Invite the bot again with the "applications.commands" scope ticked.');
 	}
